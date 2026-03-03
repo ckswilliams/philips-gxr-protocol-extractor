@@ -1,0 +1,220 @@
+The purpose of this software is to convert the data from a Philips General X-Ray system into 
+a human-readable excel file, allowing detailed audit without manually going through the 
+protocols on the system itself.
+
+There are several steps involved.
+
+
+
+Firstly, in order to use this script, you need to export the .epx file from the Philips x-ray system.
+This is accomplished in the x-ray system by:
+ - Insert USB drive
+ - Log in with elevated privalages (usually eleva/eleva).
+ - Navigate to settings
+ - Settings
+ - EVA
+ - EVA tool > you might need a password here, but hopefully not
+ - Backup database
+ - To external drive
+ - Save the .epx file to your USB
+ 
+You might also be able to get the .epx file directly from Philips service.
+ 
+Back at the ranch:
+ - Rename the .epx file to .zip
+ - Unzip the file
+ - These files form a backup for a Microsoft SQL Server database
+
+
+We need to open the database. There are several methods for accomplishing this.
+
+
+Recommended method: Temporary docker container using a script
+
+Requirements:
+System running Docker, the ability to pull docker images from the cloud, and the ability to run a bash shell script (so running linux, or using linux subsystem for windows)
+
+ - Copy the .mdf, .ndf, and .ldf files that were inside the .epx file to a directory on the system.
+ - Run the docker_extract_philips_eva.sh script
+ ->  ./docker_extract_philips_eva.sh --data-dir /path/to/dbfiles --outdir /path/to/outputdirectory
+ - It should, if the stars align, import the database, extract the critical information into two CSV files, and place them in the output directory.
+ 
+ 
+Method 2: Manual docker image
+
+Requirements: System running docker and the ability to pull docker images from the cloud
+
+Note that these instructions are written for Ubuntu, but they should be fairly easy to modify for other operating systems.
+
+
+Pull the docker image
+docker pull mcr.microsoft.com/mssql/server:2022-latest
+
+Run the SQL image
+sudo docker run -e "ACCEPT_EULA=Y" -e "MSSQL_SA_PASSWORD=sapassword@1" \
+   -p 1433:1433 --name sql1 --hostname sql1 \
+   -d \
+   mcr.microsoft.com/mssql/server:2022-latest
+   
+sudo docker exec -it sql1 /opt/mssql-tools18/bin/sqlcmd \
+-S localhost -C -U SA \
+ -P "$(read -sp "Enter current SA password: "; echo "${REPLY}")" \
+ -Q "ALTER LOGIN SA WITH PASSWORD=\"$(read -sp "Enter new SA password: "; echo "${REPLY}")\""
+
+Insturctions for copying across mdf/ldf/ndf files and extracting the data:
+   
+cd <directory containing directory of mdf and ldf and ndf files>
+note name of directory and name of all files contained therein
+
+Copy to maryam
+scp <folder_name> cwilliams@147.212.42.11:/home/cwilliams/
+scp -P 3389 eva_data cwilliams@147.212.42.11:/home/cwilliams/
+
+Open maryam
+Copy to docker 
+docker cp /home/cwilliams/eva_data sql1:/tmp
+
+Enter the docker image bash
+sudo docker exec -it sql1 "bash"
+
+Copy the files to the mssql data directory
+cp -r /tmp/eva_data /var/opt/mssql/data
+
+open sql and create the database. Update the filenames of this script and the directory to match those of the files copied across. These need to be renamed.
+
+/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "sapassword@1" -Q "CREATE DATABASE EVA_TEST ON PRIMARY (FILENAME = '/var/opt/mssql/data/eva_data/epxdatabase_data_eva_db_1685576269791.mdf'), FILEGROUP Test (FILENAME = '/var/opt/mssql/data/eva_data/epxdatabase_sysconf_eva_db_1685576269791.ndf') LOG ON (FILENAME='/var/opt/mssql/data/eva_data/epxdatabase_log_eva_db_1685576269791.ldf') FOR ATTACH;"
+
+echo '
+SELECT 
+[EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeName AS genSetName,
+[EVA_TEST].[dbo].[ExpoStepXGenModes].[ExpoStepXGenModeID] AS genSetID,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].PTCType,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutekV AS kV,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutemAs AS mAs,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutemA AS mA,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutems AS ms,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoFilterID AS Filter,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoFocus AS Focus,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAECMode AS AEC,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].SupportedExpoGrid AS Grid,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoTargetIndex AS EI_T
+FROM [EVA_TEST].[dbo].[ExpoStepXGenModes] 
+LEFT JOIN [EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues] ON
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoStepXGenModeID = [EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeID
+ORDER BY genSetID, genSetName, PTCType
+' > /var/opt/mssql/sqlgen.sql
+
+echo '
+SELECT 
+[EVA_TEST].[dbo].[MenuApplGroups].GenericName AS anatomical_region,
+[EVA_TEST].[dbo].[MenuAppls].GenericName AS examination_type,
+[EVA_TEST].[dbo].[MenuProcs].GenericName AS view_type,
+[EVA_TEST].[dbo].[Procedures].ProcName,
+[EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeName AS genSetName,
+[EVA_TEST].[dbo].[ExpoStepXGenModes].[ExpoStepXGenModeID] AS genSetID
+FROM [EVA_TEST].[dbo].[MenuAppls]
+LEFT JOIN [EVA_TEST].[dbo].[MenuApplGroups] ON
+  [EVA_TEST].[dbo].[MenuAppls].ApplGroupMenuID = [EVA_TEST].[dbo].[MenuApplGroups].ApplGroupMenuID
+LEFT JOIN [EVA_TEST].[dbo].[MenuProcs] ON 
+[EVA_TEST].[dbo].[MenuProcs].ApplMenuID = [EVA_TEST].[dbo].[MenuAppls].ApplMenuID
+LEFT JOIN [EVA_TEST].[dbo].[Procedures] ON
+[EVA_TEST].[dbo].[Procedures].ProcID = [EVA_TEST].[dbo].[MenuProcs].PreferredProcID
+LEFT JOIN [EVA_TEST].[dbo].[ExpoStepXGenModes] ON
+[EVA_TEST].[dbo].[Procedures].ExpoStepXGenModeID = [EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeID
+ORDER BY anatomical_region, examination_type, view_type, genSetID, genSetName
+' > /var/opt/mssql/sqlview.sql
+
+
+/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -d EVA_TEST -o "/var/opt/mssql/data/evagendata.csv" -P "sapassword@1" -i /var/opt/mssql/sqlgen.sql -W -w 999 -s","
+/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -d EVA_TEST -o "/var/opt/mssql/data/evaviewdata.csv" -P "sapassword@1" -i /var/opt/mssql/sqlview.sql -W -w 999 -s","
+
+leave the docker image and grab the csv files and put them in the home directory
+sudo docker cp sql1:/var/opt/mssql/data/evagendata.csv ~
+sudo docker cp sql1:/var/opt/mssql/data/evaviewdata.csv ~
+
+
+Good luck, you'll need it
+
+
+Method 3: Manual attach to an existing SQL Server database
+
+Requirements: SQL Server running an equal or newer version than the one used by your Philips GXR system
+
+Copy the database files to 
+D:\Program Files\Microsoft SQL Server\MSSQL11.ADAMPREDB\MSSQL\DATA\RMx
+
+Open Microsoft SQL Server Management Studio
+
+Open the database
+
+Right click databases
+ -> Attach 
+ -> Add
+ -> Navigate to the folder and .mdf file you just copied across
+ -> OK
+The exported database should appear in the object explorer now.
+Right-click the database -> rename the database to something appropriate
+
+Now we're ready to get the info
+Click 'New Query' and paste one of the SQL queries below.
+Replace all instances of EVA_x with whatever your database was named as.
+Select all -> Copy with headers -> Paste into excel for both queries for each system.
+
+
+The following queries can be used to extract the relevant data from the tables.
+However, note that in these examples you might need to change EVA_TEST to whatever you've named the database'
+
+**GEN SET SQL QUERY**
+
+SELECT 
+[EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeName AS genSetName,
+[EVA_TEST].[dbo].[ExpoStepXGenModes].[ExpoStepXGenModeID] AS genSetID,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].PTCType,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutekV AS kV,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutemAs AS mAs,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutemA AS mA,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAbsolutems AS ms,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoFilterID AS Filter,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoFocus AS Focus,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoAECMode AS AEC,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].SupportedExpoGrid AS Grid,
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoTargetIndex AS EI_T
+FROM [EVA_TEST].[dbo].[ExpoStepXGenModes] 
+LEFT JOIN [EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues] ON
+[EVA_TEST].[dbo].[ExpoStepPTCTypesWithAbsoluteValues].ExpoStepXGenModeID = [EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeID
+ORDER BY genSetID, genSetName, PTCType
+
+
+**VIEW DATA QUERY**
+
+SELECT 
+[EVA_TEST].[dbo].[MenuApplGroups].GenericName AS anatomical_region,
+[EVA_TEST].[dbo].[MenuAppls].GenericName AS examination_type,
+[EVA_TEST].[dbo].[MenuProcs].GenericName AS view_type,
+[EVA_TEST].[dbo].[Procedures].ProcName,
+[EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeName AS genSetName,
+[EVA_TEST].[dbo].[ExpoStepXGenModes].[ExpoStepXGenModeID] AS genSetID
+FROM [EVA_TEST].[dbo].[MenuAppls]
+LEFT JOIN [EVA_TEST].[dbo].[MenuApplGroups] ON
+  [EVA_TEST].[dbo].[MenuAppls].ApplGroupMenuID = [EVA_TEST].[dbo].[MenuApplGroups].ApplGroupMenuID
+LEFT JOIN [EVA_TEST].[dbo].[MenuProcs] ON 
+[EVA_TEST].[dbo].[MenuProcs].ApplMenuID = [EVA_TEST].[dbo].[MenuAppls].ApplMenuID
+LEFT JOIN [EVA_TEST].[dbo].[Procedures] ON
+[EVA_TEST].[dbo].[Procedures].ProcID = [EVA_TEST].[dbo].[MenuProcs].PreferredProcID
+LEFT JOIN [EVA_TEST].[dbo].[ExpoStepXGenModes] ON
+[EVA_TEST].[dbo].[Procedures].ExpoStepXGenModeID = [EVA_TEST].[dbo].[ExpoStepXGenModes].ExpoStepXGenModeID
+ORDER BY anatomical_region, examination_type, view_type, genSetID, genSetName
+
+Move the results of each query into a csv or excel file.
+
+
+Processing
+
+
+Once you've exported the database, it will give you a evagendata.csv and a evaviewdata.csv file.
+The python script included in this repository can be used to process these files into a pretty, relatively human-readable excel document.
+
+This is accomplished by installing the required dependencies (pandas and xlsxwriter), changing the setup cell in the script to point to your own evagendata and evaviewdata, then running the script.
+
+All things being equal, this will provide you with a nice excel document.
+
